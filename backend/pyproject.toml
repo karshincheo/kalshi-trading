@@ -50,5 +50,10 @@ testpaths = ["app/tests"]
 line-length = 120
 target-version = "py311"
 
+[tool.ruff.lint]
+# Pinned on purpose. Ruff's default rule set changes between releases, and CI
+# installs the latest ruff, so an unpinned selection breaks the build over time.
+select = ["E4", "E7", "E9", "F"]
+
 [tool.ruff.lint.per-file-ignores]
 "app/main.py" = ["E402"]  # routers must import after app + middleware setup

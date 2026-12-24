@@ -4,7 +4,8 @@ CLI entry point for the Autonomous Climate Quant Researcher.
 Usage:
     python -m app.autoresearch.cli collect [--once]
     python -m app.autoresearch.cli run [--iterations N] [--model MODEL] [--start-date DATE] [--end-date DATE]
-    python -m app.autoresearch.cli evaluate [--strategy-file PATH]
+    python -m app.autoresearch.cli evaluate STRATEGY_FILE [--dataset PATH]
+    python -m app.autoresearch.cli demo
 """
 from __future__ import annotations
 
@@ -114,6 +115,7 @@ def cmd_run(args: argparse.Namespace) -> None:
 def cmd_evaluate(args: argparse.Namespace) -> None:
     """Evaluate a specific strategy on the holdout set."""
     from app.autoresearch.config import AutoresearchSettings
+    from app.autoresearch.dataset import load_prebuilt_dataset, prepare_for_evaluation
     from app.autoresearch.evaluate import Evaluator
     from app.autoresearch.prepare import DataPipeline
 
@@ -135,10 +137,7 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
     end_date = date.fromisoformat(args.end_date) if args.end_date else None
 
     if args.dataset:
-        import pandas as pd
-
-        df = pd.read_parquet(args.dataset)
-        df["target_date"] = pd.to_datetime(df["target_date"]).dt.date
+        df = load_prebuilt_dataset(args.dataset)
     else:
         df = pipeline.build_dataset(start_date, end_date)
     if df.empty:
@@ -157,7 +156,16 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
         print("ERROR: Holdout set is empty.")
         sys.exit(1)
 
-    print(f"{label.capitalize()} set: {len(holdout)} rows")
+    # Never score a strategy on features that leak the label.
+    holdout, summary = prepare_for_evaluation(holdout)
+    print(
+        f"{label.capitalize()} set: {summary.rows} rows, {summary.markets} market(s), "
+        f"{summary.events} event(s)"
+    )
+    for feature, leaked_label in summary.leaked.items():
+        print(f"LEAK: {feature} equals {leaked_label} on every row.")
+    if summary.withheld:
+        print(f"Withheld from the strategy: {', '.join(summary.withheld)}")
 
     # Market-implied baseline: how calibrated is the market price itself?
     baseline_brier = None
@@ -173,7 +181,7 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
     print()
     print("=" * 40)
     if baseline_brier is not None:
-        print(f"Brier Score:  {result.brier_score:.4f}  (market-implied baseline: {baseline_brier:.4f} — lower is better)")
+        print(f"Brier Score:  {result.brier_score:.4f}  (market-implied baseline: {baseline_brier:.4f}, lower is better)")
     else:
         print(f"Brier Score:  {result.brier_score:.4f}")
     print(f"Sharpe Ratio: {result.sharpe_ratio:.2f}" if result.sharpe_ratio else "Sharpe Ratio: N/A")
@@ -186,12 +194,25 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
         print(f"Errors:       {result.error_log[:200]}")
     print("=" * 40)
 
-    if result.sharpe_ratio and result.sharpe_ratio > 1.5 and result.brier_score < 0.20:
+    if args.dataset:
+        print(
+            "\nPrebuilt sample: this exercises the evaluator. It is not an "
+            "out-of-sample result,\nso no pass/fail verdict is given. "
+            "Run `python -m app.autoresearch demo` for a guided read."
+        )
+    elif result.sharpe_ratio and result.sharpe_ratio > 1.5 and result.brier_score < 0.20:
         print("\n*** STRATEGY PASSES HOLDOUT VALIDATION ***")
     else:
         print("\nStrategy does not meet holdout thresholds (Sharpe > 1.5, Brier < 0.20).")
 
     pipeline.close()
+
+
+def cmd_demo(args: argparse.Namespace) -> None:
+    """Run the offline demo: safety gate, data checks, backtest table."""
+    from app.autoresearch.demo import SAMPLE_DATASET, run_demo
+
+    sys.exit(run_demo(args.dataset or SAMPLE_DATASET))
 
 
 def main() -> None:
@@ -225,6 +246,10 @@ def main() -> None:
         help="Path to a prebuilt dataset parquet (skips the cache rebuild; see data/autoresearch/sample/)",
     )
 
+    # demo
+    demo_parser = subparsers.add_parser("demo", help="Offline demo: safety gate, leak check, backtest (no API keys)")
+    demo_parser.add_argument("--dataset", type=str, default=None, help="Prebuilt dataset parquet (default: bundled sample)")
+
     args = parser.parse_args()
 
     if args.command == "collect":
@@ -233,6 +258,8 @@ def main() -> None:
         cmd_run(args)
     elif args.command == "evaluate":
         cmd_evaluate(args)
+    elif args.command == "demo":
+        cmd_demo(args)
     else:
         parser.print_help()
         sys.exit(1)

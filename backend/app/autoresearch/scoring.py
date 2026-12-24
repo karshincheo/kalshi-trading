@@ -39,6 +39,7 @@ class EvaluationResult:
     predictions: list  # list of dicts
     equity_curve: list  # list of floats
     timed_out: bool = False
+    num_fills: int = 0  # orders that executed (a signal can fail to fill)
 
     @property
     def passed(self) -> bool:

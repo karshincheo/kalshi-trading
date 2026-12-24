@@ -24,6 +24,7 @@ from typing import Optional
 import anthropic
 
 from app.autoresearch.config import AutoresearchSettings
+from app.autoresearch.dataset import find_leaked_features
 from app.autoresearch.evaluate import Evaluator
 from app.autoresearch.git_manager import GitManager
 from app.autoresearch.prepare import DataPipeline
@@ -123,6 +124,14 @@ class Orchestrator:
                 best_brier=1.0, best_sharpe=None,
                 best_iteration=0, best_code="",
                 stop_reason="No data available.",
+            )
+
+        leaked = find_leaked_features(df)
+        if leaked:
+            logger.warning(
+                "LOOK-AHEAD LEAK: %s. Strategies can read the outcome from these "
+                "features, so scores from this run are not valid research results.",
+                ", ".join(f"{f} equals {lab} on every row" for f, lab in leaked.items()),
             )
 
         train, val, holdout = self.pipeline.split(df)

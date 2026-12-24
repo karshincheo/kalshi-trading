@@ -90,7 +90,7 @@ class Evaluator:
             )
 
         # Simulate trading
-        equity_curve, trade_pnls = self._simulate_trades(predictions, df)
+        equity_curve, trade_pnls, num_fills = self._simulate_trades(predictions, df)
 
         # Compute Brier score (only for rows where outcome is known)
         pred_probs = []
@@ -137,84 +137,88 @@ class Evaluator:
             predictions=predictions,
             equity_curve=equity_curve,
             timed_out=False,
+            num_fills=num_fills,
         )
 
     def _simulate_trades(
         self,
         predictions: list[dict],
         df,  # pd.DataFrame
-    ) -> tuple[list[float], list[float]]:
+    ) -> tuple[list[float], list[float], int]:
         """
         Simulate trades through a lightweight portfolio tracker.
 
-        Returns (equity_curve, trade_pnls).
+        Fill model: a market order crosses the spread. BUY_YES pays the YES
+        ask and BUY_NO pays 1 - YES bid, plus slippage. If a quote is missing
+        the mid is used instead. Sizing (Kelly) is done at that fill price,
+        so an edge that only exists at the mid does not get traded.
+
+        Repeat buys in the same market add to the position. A buy on the
+        opposite side of an open position is skipped (no netting).
+
+        Returns (equity_curve, trade_pnls, num_fills). One entry in
+        trade_pnls per market held to settlement, net of fees. num_fills
+        counts orders that actually executed.
         """
         import pandas as pd
 
         capital = self.config.initial_capital
         cash = capital
-        positions = {}  # ticker -> {side, count, avg_cost}
+        positions = {}  # ticker -> {side, count, avg_cost, fees}
         equity_curve = [capital]
         trade_pnls = []
+        num_fills = 0
+        slippage = self.config.slippage_bps / 10000
 
         for i, pred in enumerate(predictions):
-            action = pred.get("action", "PASS").upper()
-            if action == "PASS" or i >= len(df):
+            action = str(pred.get("action", "PASS")).upper()
+            if action not in ("BUY_YES", "BUY_NO") or i >= len(df):
                 equity_curve.append(cash + self._position_value(positions, df, i))
                 continue
 
             row = df.iloc[i]
             ticker = row.get("market_ticker", f"row_{i}")
             fair_value = float(pred.get("fair_value", 0.5))
-            yes_mid = float(row.get("yes_mid", 0.5) or 0.5)
+            side = "yes" if action == "BUY_YES" else "no"
 
-            # Size via Kelly
-            if action == "BUY_YES":
-                kelly = kelly_full(
-                    p_true=fair_value,
-                    market_price=yes_mid,
-                    bankroll=cash,
-                    fraction=self.config.kelly_fraction,
-                    min_edge=0.02,
-                    max_position_pct=0.10,
-                )
-                contracts = kelly.recommended_contracts
-                if contracts > 0:
-                    fill_price = yes_mid + self.config.slippage_bps / 10000
-                    fill_price = min(fill_price, 0.99)
-                    cost = contracts * fill_price
-                    fee = cost * self.config.kalshi_fee_bps / 10000
-                    if cost + fee <= cash:
-                        cash -= cost + fee
+            held = positions.get(ticker)
+            quote = self._touch_price(row, side)
+            if quote is None or (held is not None and held["side"] != side):
+                equity_curve.append(cash + self._position_value(positions, df, i))
+                continue
+
+            fill_price = min(quote + slippage, 0.99)
+            sizing = {
+                "bankroll": cash,
+                "fraction": self.config.kelly_fraction,
+                "min_edge": 0.02,
+                "max_position_pct": 0.10,
+            }
+            if side == "yes":
+                kelly = kelly_full(p_true=fair_value, market_price=fill_price, **sizing)
+            else:
+                kelly = kelly_for_no(p_true_yes=fair_value, no_market_price=fill_price, **sizing)
+            contracts = kelly.recommended_contracts
+            if contracts > 0:
+                cost = contracts * fill_price
+                fee = cost * self.config.kalshi_fee_bps / 10000
+                if cost + fee <= cash:
+                    cash -= cost + fee
+                    num_fills += 1
+                    if held is None:
                         positions[ticker] = {
-                            "side": "yes",
+                            "side": side,
                             "count": contracts,
                             "avg_cost": fill_price,
+                            "fees": fee,
                         }
-
-            elif action == "BUY_NO":
-                no_price = 1.0 - yes_mid
-                kelly = kelly_for_no(
-                    p_true_yes=fair_value,
-                    no_market_price=no_price,
-                    bankroll=cash,
-                    fraction=self.config.kelly_fraction,
-                    min_edge=0.02,
-                    max_position_pct=0.10,
-                )
-                contracts = kelly.recommended_contracts
-                if contracts > 0:
-                    fill_price = no_price + self.config.slippage_bps / 10000
-                    fill_price = min(fill_price, 0.99)
-                    cost = contracts * fill_price
-                    fee = cost * self.config.kalshi_fee_bps / 10000
-                    if cost + fee <= cash:
-                        cash -= cost + fee
-                        positions[ticker] = {
-                            "side": "no",
-                            "count": contracts,
-                            "avg_cost": fill_price,
-                        }
+                    else:
+                        total = held["count"] + contracts
+                        held["avg_cost"] = (
+                            held["avg_cost"] * held["count"] + cost
+                        ) / total
+                        held["count"] = total
+                        held["fees"] += fee
 
             equity_curve.append(cash + self._position_value(positions, df, i))
 
@@ -229,19 +233,44 @@ class Evaluator:
                 continue
 
             count = pos["count"]
-            avg_cost = pos["avg_cost"]
 
             if pos["side"] == "yes":
                 payout = count * 1.0 if outcome == 1 else 0.0
             else:
                 payout = count * 1.0 if outcome == 0 else 0.0
 
-            pnl = payout - count * avg_cost
+            pnl = payout - count * pos["avg_cost"] - pos["fees"]
             trade_pnls.append(pnl)
             cash += payout
 
         equity_curve.append(cash)
-        return equity_curve, trade_pnls
+        return equity_curve, trade_pnls, num_fills
+
+    @staticmethod
+    def _touch_price(row, side: str) -> float | None:
+        """
+        Price a market order would pay for one contract, before slippage.
+
+        YES is bought at the YES ask. NO is bought at 1 - YES bid. Falls back
+        to the mid when the quote is missing. Returns None when there is no
+        tradable price (for example a NO order against a zero bid).
+        """
+        import pandas as pd
+
+        def _num(key):
+            value = row.get(key)
+            return None if value is None or pd.isna(value) else float(value)
+
+        mid = _num("yes_mid")
+        if side == "yes":
+            ask = _num("yes_ask")
+            price = ask if ask is not None else mid
+        else:
+            bid = _num("yes_bid")
+            price = 1.0 - bid if bid is not None else (1.0 - mid if mid is not None else None)
+        if price is None or not (0.0 < price < 1.0):
+            return None
+        return price
 
     @staticmethod
     def _position_value(positions: dict, df, current_idx: int) -> float:

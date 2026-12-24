@@ -16,15 +16,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      # The unit tests cover the pure quant core (Kelly/Brier/DEPO/HRP) and the
-      # autoresearch AST validator — deliberately runnable without the full
-      # FastAPI/anthropic stack or any API keys.
-      - run: pip install numpy scipy pydantic pytest ruff
+      # Full install, no API keys. The tests cover the quant core
+      # (Kelly/Brier/DEPO/HRP), the AST validator, the backtest simulator,
+      # the look-ahead leak check and the offline demo.
+      - run: pip install -e backend pytest ruff
       - name: Lint
         run: ruff check backend
       - name: Tests
         run: pytest app/tests -q --strict-markers
         working-directory: backend
+      # The README pastes this output. Running it here means the first thing
+      # a visitor runs cannot silently break. It exits non-zero if the safety
+      # gate gives a wrong verdict or a strategy fails to evaluate.
+      - name: Demo (offline, no keys)
+        run: make demo
 
   install-smoke:
     # Exercises the README quickstart's first step on a cacheless machine:
