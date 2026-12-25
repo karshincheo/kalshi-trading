@@ -27,7 +27,6 @@ from app.schemas.market import MarketOut
 
 logger = logging.getLogger(__name__)
 
-KALSHI_PUBLIC_BASE = "https://trading-api.kalshi.com/trade-api/v2"
 
 
 class TemperatureMarketCollector:

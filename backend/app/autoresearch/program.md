@@ -65,7 +65,11 @@ def predict(row: dict) -> dict:
 ## Allowed Imports
 ONLY these modules: `pandas`, `numpy`, `scikit-learn` (sklearn), `scipy`, `math`, `statistics`, `collections`, `functools`, `itertools`, `datetime`, `re`, `copy`, `json`
 
-You CANNOT use: `os`, `sys`, `subprocess`, `socket`, `http`, `urllib`, `requests`, `open()`, `exec()`, `eval()`, `__import__()`, or any I/O.
+You CANNOT use: `os`, `sys`, `subprocess`, `socket`, `http`, `urllib`, `requests`, `open()`, `exec()`, `eval()`, `__import__()`, `getattr()`, `setattr()`, `globals()`, `vars()`, or any I/O.
+
+A static check rejects your code before it runs if it contains any of these:
+- File or network I/O through the allowed libraries: pandas `read_*` and `to_*` (only in-memory converters such as `to_dict`, `to_numpy`, `to_datetime` and `to_numeric` are allowed), numpy `load`, `save*`, `loadtxt`, `genfromtxt`, `fromfile`, `tofile`, `memmap`, anything named `load_*`, `save_*` or `fetch_*`, `scipy.io`, `sklearn.datasets`.
+- Any attribute whose name starts with an underscore (so no `self._x` and no dunder access). Use plain names for your own state.
 
 ## Rules
 1. You must NOT access any data beyond what is in `row`
@@ -76,12 +80,11 @@ You CANNOT use: `os`, `sys`, `subprocess`, `socket`, `http`, `urllib`, `requests
 6. Always return valid output — never raise exceptions
 
 ## Scoring (what you are optimizing)
-- **PRIMARY: Brier Score** (lower is better) — measures probability calibration
+- **Brier Score** on the validation split (lower is better). It measures probability calibration.
   - Formula: (1/N) × Σ(predicted_prob - actual_outcome)²
   - Perfect = 0.0, random coin flip = 0.25, always wrong = 1.0
-  - Current best: {best_brier}
-- **SECONDARY: Sharpe Ratio** (higher is better, target > 1.5)
-  - Current: {current_sharpe}
+  - Score to beat: {best_brier}. This is the best of: the strategy the run started from, the market's own price (`implied_prob`) on the same rows, and any candidate accepted so far.
+- Your candidate is accepted only if it runs without errors, places at least one trade, and scores strictly below that number. Echoing the market price cannot be accepted.
 - You see **train metrics (full)** and **validation metrics (summary)**
 - There is a **holdout set you NEVER see** — overfitting to train will be detected
 
@@ -97,7 +100,6 @@ You CANNOT use: `os`, `sys`, `subprocess`, `socket`, `http`, `urllib`, `requests
 | Metric       | Train          | Validation     |
 |-------------|----------------|----------------|
 | Brier Score | {train_brier}  | {val_brier}    |
-| Sharpe Ratio| {train_sharpe} | {val_sharpe}   |
 | Trades      | {train_trades} | {val_trades}   |
 | Win Rate    | {train_winrate}| {val_winrate}  |
 

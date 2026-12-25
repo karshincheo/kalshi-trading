@@ -161,7 +161,7 @@ async def lifespan(app: FastAPI):
 # ── FastAPI app ────────────────────────────────────────────────────
 app = FastAPI(
     title="Kalshi Trading Bot",
-    description="World-class prediction market trading bot",
+    description="Kalshi prediction market paper-trading bot and research harness",
     version="0.1.0",
     lifespan=lifespan,
 )

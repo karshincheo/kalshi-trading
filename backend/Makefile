@@ -13,7 +13,7 @@ test:
 	pytest -q
 
 demo:
-	python -m app.autoresearch evaluate app/autoresearch/strategies/seed_strategy.py --dataset data/autoresearch/sample/backtest_sample.parquet
+	python -m app.autoresearch demo
 
 lint:
 	ruff check .

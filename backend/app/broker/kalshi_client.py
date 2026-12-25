@@ -4,8 +4,11 @@ KalshiClient — Wraps the Kalshi REST API (demo and live).
 Uses httpx for async HTTP. Authentication uses RSA-PSS signature
 (Kalshi's API key auth scheme).
 
-When BROKER_MODE=demo: connects to demo-trading-api.kalshi.co
-When BROKER_MODE=live: connects to trading-api.kalshi.com
+When BROKER_MODE=demo: connects to settings.kalshi_demo_base_url
+When BROKER_MODE=live: connects to settings.kalshi_live_base_url
+
+Not covered by tests, and not run against the live API in this repo's
+history. Treat it as unverified.
 
 Public market data endpoints (no auth required):
   GET /markets, GET /markets/{ticker}, GET /markets/{ticker}/orderbook
@@ -28,7 +31,19 @@ from app.schemas.position import PositionOut
 from app.schemas.portfolio import PortfolioSummary
 
 # Public base URL for unauthenticated market data (works in paper mode too)
-PUBLIC_BASE_URL = "https://trading-api.kalshi.com/trade-api/v2"
+PUBLIC_BASE_URL = settings.kalshi_live_base_url
+
+
+def api_status_filter(status: str) -> str:
+    """
+    Translate this app's market status into the value the API filter takes.
+
+    The app calls a tradable market "active", which is also what the API
+    puts in a market's own `status` field. The `status` query parameter is
+    a different vocabulary: it rejects "active" with HTTP 400 and wants
+    "open". Other values pass through unchanged.
+    """
+    return "open" if status == "active" else status
 
 
 class KalshiClient:
@@ -136,7 +151,7 @@ class KalshiClient:
     ) -> list[MarketOut]:
         # Use public base URL for market data (no auth needed)
         async with httpx.AsyncClient(base_url=PUBLIC_BASE_URL, timeout=15.0) as client:
-            params: dict = {"limit": limit, "status": status}
+            params: dict = {"limit": limit, "status": api_status_filter(status)}
             if category:
                 params["category"] = category
             if cursor:
