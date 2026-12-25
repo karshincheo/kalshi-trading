@@ -13,7 +13,7 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING
 
-from app.broker.kalshi_client import KalshiClient
+from app.broker.kalshi_client import PUBLIC_BASE_URL, KalshiClient
 
 if TYPE_CHECKING:
     from app.broker.base import IBroker
@@ -21,9 +21,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 # Public Kalshi client for market data (no auth)
-_public_client = KalshiClient(
-    base_url="https://trading-api.kalshi.com/trade-api/v2"
-)
+_public_client = KalshiClient(base_url=PUBLIC_BASE_URL)
 
 
 class MarketPoller:

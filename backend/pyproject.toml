@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "kalshi-trading-bot"
 version = "0.1.0"
-description = "World-class Kalshi prediction market trading bot"
+description = "Kalshi prediction market research harness and paper-trading bot"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.111.0",
@@ -43,7 +43,6 @@ where = ["."]
 include = ["app*"]
 
 [tool.pytest.ini_options]
-asyncio_mode = "auto"
 testpaths = ["app/tests"]
 
 [tool.ruff]

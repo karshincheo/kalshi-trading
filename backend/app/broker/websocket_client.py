@@ -1,8 +1,8 @@
 """
 Kalshi WebSocket client for real-time market data.
 
-Kalshi WS endpoint: wss://trading-api.kalshi.com/trade-api/ws/v2
-Demo WS endpoint: wss://demo-trading-api.kalshi.co/trade-api/ws/v2
+Kalshi WS endpoint: wss://api.elections.kalshi.com/trade-api/ws/v2
+Demo WS endpoint: wss://demo-api.kalshi.co/trade-api/ws/v2
 
 Subscription channels:
   - ticker: real-time price updates (bid/ask/last)
@@ -25,8 +25,8 @@ from websockets.exceptions import ConnectionClosed
 log = logging.getLogger(__name__)
 
 # WS endpoints
-LIVE_WS_URL = "wss://trading-api.kalshi.com/trade-api/ws/v2"
-DEMO_WS_URL = "wss://demo-trading-api.kalshi.co/trade-api/ws/v2"
+LIVE_WS_URL = "wss://api.elections.kalshi.com/trade-api/ws/v2"
+DEMO_WS_URL = "wss://demo-api.kalshi.co/trade-api/ws/v2"
 
 
 class KalshiWebSocketClient:

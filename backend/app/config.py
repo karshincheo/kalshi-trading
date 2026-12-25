@@ -46,8 +46,10 @@ class Settings(BaseSettings):
     kalshi_api_key: Optional[str] = None
     kalshi_private_key_path: Optional[str] = None
     kalshi_private_key_b64: Optional[str] = None
-    kalshi_live_base_url: str = "https://trading-api.kalshi.com/trade-api/v2"
-    kalshi_demo_base_url: str = "https://demo-trading-api.kalshi.co/trade-api/v2"
+    # Same production host the autoresearch collector uses. The older
+    # trading-api.kalshi.com host no longer serves these endpoints.
+    kalshi_live_base_url: str = "https://api.elections.kalshi.com/trade-api/v2"
+    kalshi_demo_base_url: str = "https://demo-api.kalshi.co/trade-api/v2"
 
     @property
     def kalshi_base_url(self) -> str:
