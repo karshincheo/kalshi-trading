@@ -14,19 +14,30 @@ class AutoresearchSettings(BaseSettings):
 
     # --- LLM ---
     anthropic_api_key: str = ""
-    anthropic_model: str = "claude-sonnet-4-20250514"
+    # No default on purpose: model ids go stale. Set AUTORESEARCH_ANTHROPIC_MODEL
+    # or pass --model to `run`.
+    anthropic_model: str = ""
     llm_temperature: float = 0.7
     llm_max_tokens: int = 4096
 
     # --- Loop control ---
     max_iterations: int = 1000
-    target_brier: float = 0.15
+    # Stop early once the best validation Brier beats the market's own Brier
+    # on the same rows by this fraction (0.10 means 10% lower). The bar is
+    # relative because a fixed number can sit above the market's score, in
+    # which case the loop would stop at once having shown nothing.
+    target_brier_skill: float = 0.10
     plateau_patience: int = 20
+    # Iterations in a row with no usable LLM response before the run stops
+    # and reports a failure. These do not count toward the plateau.
+    llm_max_consecutive_failures: int = 3
 
     # --- Sandbox ---
     sandbox_timeout_seconds: int = 60
     sandbox_max_retries: int = 3
-    sandbox_dir: str = "/tmp/autoresearch_sandbox"
+    # Working directory for the strategy subprocess. None means a fresh
+    # temporary directory per execution, so two runs cannot collide.
+    sandbox_dir: Optional[str] = None
 
     # --- Data splits ---
     train_pct: float = 0.70
@@ -37,7 +48,12 @@ class AutoresearchSettings(BaseSettings):
     initial_capital: float = 10_000.0
     kelly_fraction: float = 0.25
     slippage_bps: float = 5.0
-    kalshi_fee_bps: float = 7.0  # Kalshi taker fee
+    # Taker fee per order: rate * multiplier * contracts * price * (1 - price),
+    # rounded up to `kalshi_fee_round_to` dollars. See scoring.kalshi_taker_fee
+    # for where these numbers come from and how far they were verified.
+    kalshi_fee_rate: float = 0.07
+    kalshi_fee_multiplier: float = 1.0
+    kalshi_fee_round_to: float = 0.01
 
     # --- Phase 3 live cap ---
     max_daily_spend: float = 50.0

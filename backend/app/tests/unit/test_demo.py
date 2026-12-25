@@ -126,6 +126,8 @@ class TestDemoEndToEnd:
             "[2/3] Data checks",
             "[3/3] Backtest",
             "REJECT  reads a local file",
+            "REJECT  reads the labels via pandas",
+            "REJECT  writes a file via numpy",
             "ACCEPT  seed_strategy.py",
             "LEAK: forecast_high_f equals actual_high_f",
             "market price",

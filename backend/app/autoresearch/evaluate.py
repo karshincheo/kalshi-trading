@@ -1,8 +1,8 @@
 """
 Module B: Backtesting Engine.
 
-Executes LLM-generated strategy code against historical data via the sandbox,
-simulates trading through PaperBroker, and computes performance metrics.
+Runs strategy code against historical rows in a subprocess (see sandbox.py),
+simulates trades with its own small portfolio tracker, and computes metrics.
 
 This module is immutable — the agent cannot modify it.
 """
@@ -14,7 +14,7 @@ import logging
 from app.autoresearch.config import AutoresearchSettings
 from app.autoresearch.prepare import AGENT_COLUMNS
 from app.autoresearch.sandbox import execute_strategy, validate_strategy_source
-from app.autoresearch.scoring import EvaluationResult
+from app.autoresearch.scoring import EvaluationResult, kalshi_taker_fee
 from app.core.math.kelly import kelly_full, kelly_for_no
 from app.core.math.metrics import (
     brier_score,
@@ -92,18 +92,34 @@ class Evaluator:
         # Simulate trading
         equity_curve, trade_pnls, num_fills = self._simulate_trades(predictions, df)
 
-        # Compute Brier score (only for rows where outcome is known)
+        # Compute Brier score on rows where the outcome is known. When the
+        # frame has a market price column, rows with no price are skipped
+        # too, so the strategy is scored on exactly the rows that
+        # scoring.market_implied_brier uses for the market.
+        has_price = "implied_prob" in df.columns
         pred_probs = []
         outcomes = []
+        invalid_fair_values = 0
         for i, pred in enumerate(predictions):
             if i < len(df):
                 outcome = df.iloc[i].get("outcome")
-                if pd.notna(outcome):
-                    fair_value = pred.get("fair_value", 0.5)
-                    pred_probs.append(float(fair_value))
+                priced = not has_price or pd.notna(df.iloc[i].get("implied_prob"))
+                if pd.notna(outcome) and priced:
+                    fair_value = self._as_probability(pred.get("fair_value", 0.5))
+                    if fair_value is None:
+                        invalid_fair_values += 1
+                        fair_value = 0.5
+                    pred_probs.append(fair_value)
                     outcomes.append(int(outcome))
 
         bs = brier_score(pred_probs, outcomes) if pred_probs else 1.0
+        if invalid_fair_values:
+            # Reported as an error so the result does not count as a pass.
+            note = (
+                f"{invalid_fair_values} row(s) returned a fair_value that is not "
+                f"a number between 0 and 1. They were scored as 0.5."
+            )
+            error_log = f"{error_log}\n{note}" if error_log else note
 
         # Compute trading metrics
         metrics = compute_all_metrics(equity_curve, trade_pnls)
@@ -114,13 +130,8 @@ class Evaluator:
         )
 
         logger.info(
-            "[%s] Brier=%.4f Sharpe=%s Trades=%d Actions=%d Time=%.1fs",
-            label,
-            bs,
-            f"{metrics['sharpe_ratio']:.2f}" if metrics["sharpe_ratio"] else "N/A",
-            n_trades,
-            n_actions,
-            elapsed,
+            "[%s] Brier=%.4f Trades=%d Actions=%d Time=%.1fs",
+            label, bs, n_trades, n_actions, elapsed,
         )
 
         return EvaluationResult(
@@ -150,8 +161,13 @@ class Evaluator:
 
         Fill model: a market order crosses the spread. BUY_YES pays the YES
         ask and BUY_NO pays 1 - YES bid, plus slippage. If a quote is missing
-        the mid is used instead. Sizing (Kelly) is done at that fill price,
-        so an edge that only exists at the mid does not get traded.
+        the mid is used instead, which is optimistic. Sizing (Kelly) is done
+        at the fill price plus the per-contract fee, so an edge that only
+        exists at the mid, or that the fee eats, does not get traded.
+
+        Mark to market uses the last mid seen for each held market, by row
+        position. The frame's index labels are never used, so a split that
+        keeps its original index gives the same curve as a fresh one.
 
         Repeat buys in the same market add to the position. A buy on the
         opposite side of an open position is skipped (no netting).
@@ -165,29 +181,41 @@ class Evaluator:
         capital = self.config.initial_capital
         cash = capital
         positions = {}  # ticker -> {side, count, avg_cost, fees}
+        last_mid = {}  # ticker -> latest usable mid at or before the current row
         equity_curve = [capital]
         trade_pnls = []
         num_fills = 0
         slippage = self.config.slippage_bps / 10000
+        fee_rate = self.config.kalshi_fee_rate * self.config.kalshi_fee_multiplier
 
         for i, pred in enumerate(predictions):
+            row = df.iloc[i] if i < len(df) else None
+            ticker = row.get("market_ticker", f"row_{i}") if row is not None else None
+            if row is not None:
+                mid = row.get("yes_mid")
+                if mid is not None and not pd.isna(mid):
+                    last_mid[ticker] = float(mid)
+
             action = str(pred.get("action", "PASS")).upper()
-            if action not in ("BUY_YES", "BUY_NO") or i >= len(df):
-                equity_curve.append(cash + self._position_value(positions, df, i))
+            if action not in ("BUY_YES", "BUY_NO") or row is None:
+                equity_curve.append(cash + self._position_value(positions, last_mid))
                 continue
 
-            row = df.iloc[i]
-            ticker = row.get("market_ticker", f"row_{i}")
-            fair_value = float(pred.get("fair_value", 0.5))
+            fair_value = self._as_probability(pred.get("fair_value", 0.5))
+            if fair_value is None:  # nothing to size a trade on
+                equity_curve.append(cash + self._position_value(positions, last_mid))
+                continue
             side = "yes" if action == "BUY_YES" else "no"
 
             held = positions.get(ticker)
             quote = self._touch_price(row, side)
             if quote is None or (held is not None and held["side"] != side):
-                equity_curve.append(cash + self._position_value(positions, df, i))
+                equity_curve.append(cash + self._position_value(positions, last_mid))
                 continue
 
             fill_price = min(quote + slippage, 0.99)
+            # Size on the all-in cost of one contract, fee included.
+            all_in_price = min(fill_price + fee_rate * fill_price * (1.0 - fill_price), 0.99)
             sizing = {
                 "bankroll": cash,
                 "fraction": self.config.kelly_fraction,
@@ -195,13 +223,19 @@ class Evaluator:
                 "max_position_pct": 0.10,
             }
             if side == "yes":
-                kelly = kelly_full(p_true=fair_value, market_price=fill_price, **sizing)
+                kelly = kelly_full(p_true=fair_value, market_price=all_in_price, **sizing)
             else:
-                kelly = kelly_for_no(p_true_yes=fair_value, no_market_price=fill_price, **sizing)
+                kelly = kelly_for_no(p_true_yes=fair_value, no_market_price=all_in_price, **sizing)
             contracts = kelly.recommended_contracts
             if contracts > 0:
                 cost = contracts * fill_price
-                fee = cost * self.config.kalshi_fee_bps / 10000
+                fee = kalshi_taker_fee(
+                    contracts,
+                    fill_price,
+                    rate=self.config.kalshi_fee_rate,
+                    multiplier=self.config.kalshi_fee_multiplier,
+                    round_to=self.config.kalshi_fee_round_to,
+                )
                 if cost + fee <= cash:
                     cash -= cost + fee
                     num_fills += 1
@@ -220,7 +254,7 @@ class Evaluator:
                         held["count"] = total
                         held["fees"] += fee
 
-            equity_curve.append(cash + self._position_value(positions, df, i))
+            equity_curve.append(cash + self._position_value(positions, last_mid))
 
         # Settle all remaining positions at outcome
         for ticker, pos in list(positions.items()):
@@ -245,6 +279,17 @@ class Evaluator:
 
         equity_curve.append(cash)
         return equity_curve, trade_pnls, num_fills
+
+    @staticmethod
+    def _as_probability(value) -> float | None:
+        """`value` as a float in [0, 1], or None if it is not one."""
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        if number != number or not (0.0 <= number <= 1.0):
+            return None
+        return number
 
     @staticmethod
     def _touch_price(row, side: str) -> float | None:
@@ -273,25 +318,22 @@ class Evaluator:
         return price
 
     @staticmethod
-    def _position_value(positions: dict, df, current_idx: int) -> float:
-        """Estimate current position value using latest mid prices."""
+    def _position_value(positions: dict, last_mid: dict) -> float:
+        """
+        Mark open positions at the last mid seen for each market.
 
+        A position whose market has shown no usable mid yet is carried at
+        cost.
+        """
         value = 0.0
         for ticker, pos in positions.items():
-            # Use current market mid as estimate
-            ticker_rows = df[df["market_ticker"] == ticker]
-            if ticker_rows.empty:
-                continue
-            # Find the closest row at or before current_idx
-            valid = ticker_rows[ticker_rows.index <= current_idx]
-            if valid.empty:
-                continue
-            mid = valid.iloc[-1].get("yes_mid", 0.5) or 0.5
-            count = pos["count"]
-            if pos["side"] == "yes":
-                value += count * mid
+            mid = last_mid.get(ticker)
+            if mid is None:
+                value += pos["count"] * pos["avg_cost"]
+            elif pos["side"] == "yes":
+                value += pos["count"] * mid
             else:
-                value += count * (1.0 - mid)
+                value += pos["count"] * (1.0 - mid)
         return value
 
     def _error_result(self, msg: str) -> EvaluationResult:

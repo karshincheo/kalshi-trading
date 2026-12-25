@@ -39,6 +39,30 @@ AGENT_COLUMNS = [
 LABEL_COLUMNS = ["actual_high_f", "actual_low_f", "outcome"]
 
 
+def _quote_or_nan(value) -> float:
+    """A quote as a float, or NaN when it is missing."""
+    if value is None or pd.isna(value):
+        return np.nan
+    return float(value)
+
+
+def quote_fields(snap) -> tuple[float, float, float, float]:
+    """
+    (yes_bid, yes_ask, yes_mid, spread) for one snapshot.
+
+    A missing bid or ask stays NaN. It used to be filled in as a bid of 0 or
+    an ask of 1, which invented a quote, a 50 cent mid and a spread that
+    were never in the data. The mid is the recorded mid if there is one,
+    else the average of bid and ask when both exist, else NaN.
+    """
+    yes_bid = _quote_or_nan(snap.get("yes_bid"))
+    yes_ask = _quote_or_nan(snap.get("yes_ask"))
+    yes_mid = _quote_or_nan(snap.get("yes_mid"))
+    if np.isnan(yes_mid):
+        yes_mid = (yes_bid + yes_ask) / 2  # NaN if either side is missing
+    return yes_bid, yes_ask, yes_mid, yes_ask - yes_bid
+
+
 class DataPipeline:
     """Builds the merged Kalshi + weather dataset for autoresearch."""
 
@@ -156,9 +180,7 @@ class DataPipeline:
                     outcome = 1 if result == "yes" else 0
 
             # Compute derived features
-            yes_bid = snap.get("yes_bid") or 0
-            yes_ask = snap.get("yes_ask") or 1
-            yes_mid = snap.get("yes_mid") or (yes_bid + yes_ask) / 2
+            yes_bid, yes_ask, yes_mid, spread = quote_fields(snap)
 
             close_time = pd.to_datetime(snap.get("close_time"))
             hours_to_close = np.nan
@@ -181,7 +203,7 @@ class DataPipeline:
                 "yes_bid": yes_bid,
                 "yes_ask": yes_ask,
                 "yes_mid": yes_mid,
-                "spread": yes_ask - yes_bid,
+                "spread": spread,
                 "volume_24h": snap.get("volume_24h", 0),
                 "open_interest": snap.get("open_interest", 0),
                 "hours_to_close": hours_to_close,
@@ -250,11 +272,11 @@ class DataPipeline:
         train_cutoff = dates[int(n * self.config.train_pct)]
         val_cutoff = dates[int(n * (self.config.train_pct + self.config.val_pct))]
 
-        train = df[df["target_date"] < train_cutoff].copy()
+        train = df[df["target_date"] < train_cutoff].reset_index(drop=True)
         val = df[
             (df["target_date"] >= train_cutoff) & (df["target_date"] < val_cutoff)
-        ].copy()
-        holdout = df[df["target_date"] >= val_cutoff].copy()
+        ].reset_index(drop=True)
+        holdout = df[df["target_date"] >= val_cutoff].reset_index(drop=True)
 
         logger.info(
             "Split: train=%d (<%s), val=%d (<%s), holdout=%d",

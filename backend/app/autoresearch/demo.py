@@ -30,7 +30,7 @@ from app.autoresearch.dataset import (
 )
 from app.autoresearch.evaluate import Evaluator
 from app.autoresearch.sandbox import validate_strategy_source
-from app.autoresearch.scoring import EvaluationResult
+from app.autoresearch.scoring import EvaluationResult, market_implied_brier
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 STRATEGY_DIR = Path(__file__).resolve().parent / "strategies"
@@ -72,6 +72,22 @@ UNSAFE_EXAMPLES: list[tuple[str, str]] = [
         "evaluates a dynamic string",
         "def predict(row):\n"
         "    return eval(row['market_ticker'])\n",
+    ),
+    (
+        "reads the labels via pandas",
+        "import pandas as pd\n"
+        "\n"
+        "def predict(row):\n"
+        "    answers = pd.read_parquet('data/autoresearch/sample/backtest_sample.parquet')\n"
+        "    return {'action': 'PASS', 'fair_value': float(answers['outcome'].iloc[0])}\n",
+    ),
+    (
+        "writes a file via numpy",
+        "import numpy as np\n"
+        "\n"
+        "def predict(row):\n"
+        "    np.savetxt('/tmp/prices.txt', [row['yes_mid']])\n"
+        "    return {'action': 'PASS', 'fair_value': 0.5}\n",
     ),
     (
         "has no predict() function",
@@ -137,12 +153,6 @@ def run_timeout_check(df, sandbox_dir: str) -> EvaluationResult:
     return Evaluator(config).evaluate(RUNAWAY_STRATEGY, df.head(5), label="timeout-demo")
 
 
-def market_implied_brier(df) -> float:
-    """Brier score of the market's own price. The number every strategy has to beat."""
-    scored = df.dropna(subset=["implied_prob", "outcome"])
-    return float(((scored["implied_prob"] - scored["outcome"]) ** 2).mean())
-
-
 def _to_row(name: str, result: EvaluationResult, initial_capital: float) -> BacktestRow:
     signals = sum(
         1 for p in result.predictions if str(p.get("action", "PASS")).upper() != "PASS"
@@ -184,7 +194,7 @@ def render_gate(results: list[GateResult], timeout_result: EvaluationResult) -> 
     lines = [_rule("[1/3] Safety gate: can this generated code be allowed to run?")]
     for r in results:
         verdict = "ACCEPT" if r.accepted else "REJECT"
-        reason = r.errors[0] if r.errors else "no forbidden imports or calls"
+        reason = r.errors[0] if r.errors else "no blocked imports, names or calls"
         lines.append(f"  {verdict}  {r.name:<28} {reason}")
     killed = "killed" if timeout_result.timed_out else "NOT KILLED"
     lines.append(
@@ -193,7 +203,8 @@ def render_gate(results: list[GateResult], timeout_result: EvaluationResult) -> 
         f"after {timeout_result.elapsed_seconds:.1f}s."
     )
     lines.append(
-        "  The static check is a pre-filter, not a security boundary. See the README."
+        "  The static check is a blocklist. It is not a sandbox, and the subprocess\n"
+        "  runs with your own permissions. The README lists a known way past it."
     )
     return lines
 
@@ -237,8 +248,11 @@ def render_backtest(
     lines = [_rule("[3/3] Backtest: does anything beat the market's own price?")]
     lines.append(
         f"  ${config.initial_capital:,.0f} start, {config.kelly_fraction:g}x Kelly sizing, "
-        f"orders cross the spread, {config.slippage_bps:g} bps slippage, "
-        f"{config.kalshi_fee_bps:g} bps fee."
+        f"orders cross the spread, {config.slippage_bps:g} bps slippage."
+    )
+    lines.append(
+        f"  Fee per order: {config.kalshi_fee_rate * config.kalshi_fee_multiplier:g} x contracts x "
+        f"price x (1 - price), rounded up to the cent."
     )
     lines.append("")
     header = (
@@ -262,7 +276,8 @@ def render_backtest(
     lines.append("  Brier: lower is better. 'vs market' below zero means better calibrated than the price.")
     lines.append("  Signals: rows where the strategy asked to trade. Fills: orders that executed.")
     lines.append("  A signal does not fill when the edge is under 2 cents after crossing the")
-    lines.append("  spread, when there is no quote, or when it would flip an open position.")
+    lines.append("  spread and paying the fee, when there is no quote, or when it would flip")
+    lines.append("  an open position.")
     lines.append("  Positions: markets entered and held to settlement. P&L is net of fees.")
 
     lines.append(_rule("How to read this"))
@@ -307,8 +322,9 @@ def render_backtest(
         "  before its first run."
     )
     lines.append(
-        "  What this demo shows is the harness: unsafe code is stopped, leaked\n"
-        "  features are caught, and results are scored against the market."
+        "  What this demo shows is the harness: the static check rejects the unsafe\n"
+        "  examples above, a feature identical to a label is withheld, and results\n"
+        "  are scored against the market."
     )
     return lines
 

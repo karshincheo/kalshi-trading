@@ -61,6 +61,11 @@ def cmd_run(args: argparse.Namespace) -> None:
         print("Set it in your .env or shell: export AUTORESEARCH_ANTHROPIC_API_KEY=sk-...")
         sys.exit(1)
 
+    if not config.anthropic_model:
+        print("ERROR: no model set. Pass --model or set AUTORESEARCH_ANTHROPIC_MODEL.")
+        print("There is no built-in default because model ids go stale. See the README.")
+        sys.exit(1)
+
     pipeline = DataPipeline(config)
     evaluator = Evaluator(config)
     git_mgr = GitManager(config.iterations_dir)
@@ -95,21 +100,36 @@ def cmd_run(args: argparse.Namespace) -> None:
         resume_code=resume_code,
     )
 
+    def _score(value) -> str:
+        return f"{value:.4f}" if value is not None else "N/A"
+
     print()
     print("=" * 60)
-    print(f"Run ID:           {result.run_id}")
-    print(f"Iterations:       {result.total_iterations}")
-    print(f"Best Brier Score: {result.best_brier:.4f}")
-    print(f"Best Sharpe:      {result.best_sharpe:.2f}" if result.best_sharpe else "Best Sharpe:      N/A")
-    print(f"Best Iteration:   {result.best_iteration}")
-    print(f"Stop Reason:      {result.stop_reason}")
+    print(f"Run ID:            {result.run_id}")
+    print(f"Iterations:        {result.total_iterations}")
+    print(f"Failed iterations: {result.failed_iterations} (no usable LLM response)")
+    if result.withheld_features:
+        print(f"Withheld (leaked): {', '.join(result.withheld_features)}")
+    print(f"Starting strategy: {_score(result.seed_brier)} (validation Brier)")
+    print(f"Market price:      {_score(result.market_brier)} (same rows)")
+    print(f"Bar to beat:       {_score(result.bar_brier)}")
+    if result.improved:
+        print(f"Best candidate:    {result.best_brier:.4f} (iteration {result.best_iteration})")
+    else:
+        print("Best candidate:    none. No candidate beat the bar.")
+    print(f"Stop reason:       {result.stop_reason}")
     print("=" * 60)
 
-    # Save best strategy
-    if result.best_code:
+    if result.improved:
         out_path = config.iterations_dir / "best_strategy.py"
         out_path.write_text(result.best_code)
         print(f"\nBest strategy saved to: {out_path}")
+        print("It beat the bar on the validation split only. Score it once on the holdout")
+        print("with `evaluate` before believing it.")
+
+    if result.failed:
+        print("\nRUN FAILED. See the stop reason above.")
+        sys.exit(1)
 
 
 def cmd_evaluate(args: argparse.Namespace) -> None:
@@ -118,6 +138,7 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
     from app.autoresearch.dataset import load_prebuilt_dataset, prepare_for_evaluation
     from app.autoresearch.evaluate import Evaluator
     from app.autoresearch.prepare import DataPipeline
+    from app.autoresearch.scoring import market_implied_brier
 
     config = AutoresearchSettings()
     pipeline = DataPipeline(config)
@@ -168,13 +189,7 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
         print(f"Withheld from the strategy: {', '.join(summary.withheld)}")
 
     # Market-implied baseline: how calibrated is the market price itself?
-    baseline_brier = None
-    if "implied_prob" in holdout.columns and "outcome" in holdout.columns:
-        scored = holdout.dropna(subset=["implied_prob", "outcome"])
-        if not scored.empty:
-            baseline_brier = float(
-                ((scored["implied_prob"] - scored["outcome"]) ** 2).mean()
-            )
+    baseline_brier = market_implied_brier(holdout)
 
     result = evaluator.evaluate(strategy_code, holdout, label=label)
 
@@ -184,7 +199,6 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
         print(f"Brier Score:  {result.brier_score:.4f}  (market-implied baseline: {baseline_brier:.4f}, lower is better)")
     else:
         print(f"Brier Score:  {result.brier_score:.4f}")
-    print(f"Sharpe Ratio: {result.sharpe_ratio:.2f}" if result.sharpe_ratio else "Sharpe Ratio: N/A")
     print(f"Max Drawdown: {result.max_drawdown:.2%}")
     print(f"Win Rate:     {result.win_rate:.1%}")
     print(f"Trades:       {result.num_trades}")
@@ -193,6 +207,8 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
     if result.error_log:
         print(f"Errors:       {result.error_log[:200]}")
     print("=" * 40)
+    # No Sharpe ratio is printed. The evaluator's Sharpe treats every
+    # snapshot as a trading day, so the number is not meaningful.
 
     if args.dataset:
         print(
@@ -200,10 +216,18 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
             "out-of-sample result,\nso no pass/fail verdict is given. "
             "Run `python -m app.autoresearch demo` for a guided read."
         )
-    elif result.sharpe_ratio and result.sharpe_ratio > 1.5 and result.brier_score < 0.20:
-        print("\n*** STRATEGY PASSES HOLDOUT VALIDATION ***")
+    elif baseline_brier is None:
+        print("\nNo market baseline on this split, so there is nothing to compare against.")
+    elif result.error_log:
+        print("\nThe strategy did not run cleanly on the holdout. Its score does not count.")
+    elif result.brier_score < baseline_brier:
+        print(
+            f"\nBrier is {baseline_brier - result.brier_score:.4f} below the market's on the "
+            f"holdout ({summary.events} event(s)).\nThat is a point estimate with no "
+            "confidence interval. Judge it by the number of independent events."
+        )
     else:
-        print("\nStrategy does not meet holdout thresholds (Sharpe > 1.5, Brier < 0.20).")
+        print("\nThe strategy did not beat the market's Brier score on the holdout.")
 
     pipeline.close()
 
